@@ -222,6 +222,28 @@ fn make_remote_reqwest() -> Result<Client, AnisetteError> {
         .build()?)
 }
 
+const PROVISION_HTTP_ATTEMPTS: usize = 5;
+
+async fn send_with_retry<F>(mut make_request: F) -> Result<reqwest::Response, AnisetteError>
+where
+    F: FnMut() -> Result<RequestBuilder, AnisetteError>,
+{
+    for attempt in 1..=PROVISION_HTTP_ATTEMPTS {
+        let response = make_request()?.send().await?;
+        let status = response.status();
+        if matches!(status.as_u16(), 502 | 503 | 504 | 429) && attempt < PROVISION_HTTP_ATTEMPTS {
+            let delay = attempt as u64;
+            debug!(
+                "GSA returned HTTP {status}; retrying in {delay}s ({attempt}/{PROVISION_HTTP_ATTEMPTS})"
+            );
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            continue;
+        }
+        return Ok(response);
+    }
+    unreachable!("retry loop always returns on the last attempt")
+}
+
 impl AnisetteClient {
     pub async fn new(url: String) -> Result<AnisetteClient, AnisetteError> {
         let url = url.trim_end_matches('/').to_string();
@@ -297,14 +319,14 @@ impl AnisetteClient {
     pub async fn provision(&self, state: &mut AnisetteState) -> Result<(), AnisetteError> {
         debug!("Provisioning Anisette");
         let http_client = make_reqwest()?;
-        let resp = self
-            .build_apple_request(
+        let resp = send_with_retry(|| {
+            Ok(self.build_apple_request(
                 &state,
                 http_client.get("https://gsa.apple.com/grandslam/GsService2/lookup"),
                 LOOKUP_CLIENT_INFO,
-            )
-            .send()
-            .await?;
+            ))
+        })
+        .await?;
         let status = resp.status();
         let text = resp.text().await?;
         debug!("GSA lookup returned HTTP {status}: {}", body_snippet(&text));
@@ -407,20 +429,22 @@ impl AnisetteClient {
                         .await?;
                 }
                 ProvisionInput::GiveStartProvisioningData => {
-                    let http_client = make_reqwest()?;
                     let body_data = ProvisionBodyData {
                         header: Dictionary::new(),
                         request: Dictionary::new(),
                     };
-                    let resp = self
-                        .build_apple_request(
-                            state,
-                            http_client.post(start_provisioning_url),
-                            &self.client_info.client_info,
-                        )
-                        .body(plist_to_string(&body_data)?)
-                        .send()
-                        .await?;
+                    let body = plist_to_string(&body_data)?;
+                    let resp = send_with_retry(|| {
+                        let http_client = make_reqwest()?;
+                        Ok(self
+                            .build_apple_request(
+                                state,
+                                http_client.post(start_provisioning_url),
+                                &self.client_info.client_info,
+                            )
+                            .body(body.clone()))
+                    })
+                    .await?;
                     let status = resp.status();
                     let text = resp.text().await?;
                     debug!(
@@ -461,20 +485,22 @@ impl AnisetteClient {
                         .await?;
                 }
                 ProvisionInput::GiveEndProvisioningData { cpim } => {
-                    let http_client = make_reqwest()?;
                     let body_data = ProvisionBodyData {
                         header: Dictionary::new(),
                         request: Dictionary::from_iter([("cpim", cpim)].into_iter()),
                     };
-                    let resp = self
-                        .build_apple_request(
-                            state,
-                            http_client.post(end_provisioning_url),
-                            &self.client_info.client_info,
-                        )
-                        .body(plist_to_string(&body_data)?)
-                        .send()
-                        .await?;
+                    let body = plist_to_string(&body_data)?;
+                    let resp = send_with_retry(|| {
+                        let http_client = make_reqwest()?;
+                        Ok(self
+                            .build_apple_request(
+                                state,
+                                http_client.post(end_provisioning_url),
+                                &self.client_info.client_info,
+                            )
+                            .body(body.clone()))
+                    })
+                    .await?;
                     let status = resp.status();
                     let text = resp.text().await?;
                     debug!(

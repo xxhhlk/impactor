@@ -1,4 +1,4 @@
-use omnisette::AnisetteConfiguration;
+use omnisette::{AnisetteConfiguration, AnisetteError};
 use plist::{Dictionary, Value};
 use reqwest::header::{HeaderMap, HeaderValue};
 use sha2::{Digest, Sha256};
@@ -6,13 +6,66 @@ use srp::groups::G2048;
 
 use crate::Error;
 
-use crate::auth::account::{check_error, parse_response};
+use crate::auth::account::check_error;
 use crate::auth::anisette_data::AnisetteData;
 use crate::auth::{
     Account, ChallengeRequest, ChallengeRequestBody, GSA_ENDPOINT, InitRequest, InitRequestBody,
     LoginState, RequestHeader, TrustedPhoneNumber, TwoFactorAction, TwoFactorMethod,
     TwoFactorRequest,
 };
+
+/// Apple refuses most newly provisioned Anisette identities with -29004 and never
+/// accepts a refused one again, so several identities are tried in a row.
+const MAX_ANISETTE_IDENTITIES: usize = 20;
+const GSA_HTTP_ATTEMPTS: usize = 4;
+
+fn reset_anisette_identity(config: &AnisetteConfiguration) {
+    let path = config.server().state_path(config.configuration_path());
+    match std::fs::remove_file(&path) {
+        Ok(()) => log::info!("Removed Anisette state at {}", path.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => log::warn!("Failed to remove Anisette state at {}: {err}", path.display()),
+    }
+}
+
+fn is_retryable_provisioning_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Anisette(AnisetteError::InvalidResponse(_))
+            | Error::Anisette(AnisetteError::ReqwestError(_))
+            | Error::Anisette(AnisetteError::WsError(_))
+            | Error::Anisette(AnisetteError::IOError(_))
+            | Error::Anisette(AnisetteError::PlistError(_))
+    )
+}
+
+async fn post_gsa(
+    client: &reqwest::Client,
+    headers: HeaderMap,
+    body: Vec<u8>,
+) -> Result<plist::Dictionary, Error> {
+    for attempt in 1..=GSA_HTTP_ATTEMPTS {
+        let res = client
+            .post(GSA_ENDPOINT)
+            .headers(headers.clone())
+            .body(body.clone())
+            .send()
+            .await;
+        match super::parse_response(res).await {
+            Err(Error::GeneralHttpError { status, .. })
+                if matches!(status, 502 | 503 | 504 | 429) && attempt < GSA_HTTP_ATTEMPTS =>
+            {
+                let delay = 1u64 << (attempt - 1);
+                log::warn!(
+                    "GSA returned HTTP {status}; retrying in {delay}s ({attempt}/{GSA_HTTP_ATTEMPTS})"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            }
+            other => return other,
+        }
+    }
+    unreachable!("retry loop always returns on the last attempt")
+}
 
 #[macro_export]
 macro_rules! plist_get_string {
@@ -49,16 +102,49 @@ impl Account {
         tfa_closure: impl Fn(TwoFactorRequest) -> Result<TwoFactorAction, String>,
         config: AnisetteConfiguration,
     ) -> Result<Account, Error> {
-        let anisette = AnisetteData::new(config).await?;
-        Account::login_with_anisette(appleid_closure, tfa_closure, anisette).await
+        let mut identities = 0;
+        loop {
+            let anisette = match AnisetteData::new(config.clone()).await {
+                Ok(anisette) => anisette,
+                Err(err)
+                    if is_retryable_provisioning_error(&err)
+                        && identities + 1 < MAX_ANISETTE_IDENTITIES =>
+                {
+                    identities += 1;
+                    log::warn!(
+                        "Anisette provisioning failed ({err}); trying another identity ({identities} of {MAX_ANISETTE_IDENTITIES})"
+                    );
+                    reset_anisette_identity(&config);
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            match Account::login_with_anisette(&appleid_closure, &tfa_closure, anisette).await {
+                Ok(account) => return Ok(account),
+                // Apple refuses most newly provisioned Anisette identities with -29004
+                // ("possible environment mismatch") and never accepts a refused one again,
+                // so discard the identity and provision another one.
+                Err(Error::AuthSrpWithMessage(-29004, _))
+                    if identities + 1 < MAX_ANISETTE_IDENTITIES =>
+                {
+                    identities += 1;
+                    log::warn!(
+                        "Apple refused this Anisette identity (-29004); trying another ({identities} of {MAX_ANISETTE_IDENTITIES})"
+                    );
+                    reset_anisette_identity(&config);
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     pub async fn login_with_anisette<
         F: Fn() -> Result<(String, String), String>,
         G: Fn(TwoFactorRequest) -> Result<TwoFactorAction, String>,
     >(
-        appleid_closure: F,
-        tfa_closure: G,
+        appleid_closure: &F,
+        tfa_closure: &G,
         anisette: AnisetteData,
     ) -> Result<Account, Error> {
         let mut _self = Account::new_with_anisette(anisette)?;
@@ -168,6 +254,17 @@ impl Account {
             "X-MMe-Client-Info",
             HeaderValue::from_str(&anisette.get_header("x-mme-client-info")?).unwrap(),
         );
+        // Since 2026-12-25 GrandSlam answers -20970 ("account information was
+        // entered incorrectly") to requests that don't name the client app,
+        // before looking at the account. Any app name works.
+        gsa_headers.insert(
+            "X-Apple-Client-App-Name",
+            HeaderValue::from_static("Impactor"),
+        );
+        gsa_headers.insert(
+            "X-Apple-I-Client-Bundle-Id",
+            HeaderValue::from_static("com.plumeimpactor.app"),
+        );
 
         let header = RequestHeader {
             version: "1.0.1".to_string(),
@@ -188,15 +285,7 @@ impl Account {
         let mut buffer = Vec::new();
         plist::to_writer_xml(&mut buffer, &init_packet)?;
 
-        let res = self
-            .client
-            .post(GSA_ENDPOINT)
-            .headers(gsa_headers.clone())
-            .body(buffer)
-            .send()
-            .await;
-
-        let res = parse_response(res).await?;
+        let res = post_gsa(&self.client, gsa_headers.clone(), buffer).await?;
         check_error(&res)?;
 
         let salt = res.get("s").unwrap().as_data().unwrap();
@@ -236,15 +325,7 @@ impl Account {
 
         gsa_headers.insert("Connection", HeaderValue::from_static("close"));
 
-        let res = self
-            .client
-            .post(GSA_ENDPOINT)
-            .headers(gsa_headers)
-            .body(buffer)
-            .send()
-            .await;
-
-        let res = parse_response(res).await?;
+        let res = post_gsa(&self.client, gsa_headers, buffer).await?;
         check_error(&res)?;
 
         let m2 = res.get("M2").unwrap().as_data().unwrap();
