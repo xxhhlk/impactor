@@ -1,7 +1,9 @@
 use super::{Bundle, PlistInfoTrait};
 use crate::{Error, SignerApp, SignerOptions, cgbi};
 use plist::Dictionary;
-use std::path::PathBuf;
+use plume_core::PathMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::{env, fs, io::Read};
 use uuid::Uuid;
 use zip::ZipArchive;
@@ -15,6 +17,7 @@ pub struct Package {
     info_plist_dictionary: Dictionary,
     archive_entries: Vec<String>,
     pub app_icon_data: Option<Vec<u8>>,
+    path_map: OnceLock<Arc<PathMap>>,
 }
 
 impl Package {
@@ -50,6 +53,7 @@ impl Package {
             info_plist_dictionary,
             archive_entries,
             app_icon_data,
+            path_map: OnceLock::new(),
         })
     }
 
@@ -165,7 +169,14 @@ impl Package {
     pub fn get_package_bundle(&self) -> Result<Bundle, Error> {
         let file = fs::File::open(&self.package_file)?;
         let mut archive = ZipArchive::new(file)?;
-        archive.extract(&self.stage_dir)?;
+
+        // A previous attempt may have stopped halfway; never extract over it.
+        if self.stage_payload_dir.exists() {
+            fs::remove_dir_all(&self.stage_payload_dir)?;
+        }
+
+        let extracted = extract_archive(&mut archive, &self.stage_dir)?;
+        let path_map = self.path_map.get_or_init(|| Arc::new(extracted)).clone();
 
         let app_dir = fs::read_dir(&self.stage_payload_dir)?
             .filter_map(Result::ok)
@@ -173,7 +184,23 @@ impl Package {
             .find(|p| p.is_dir() && p.extension().and_then(|e| e.to_str()) == Some("app"))
             .ok_or_else(|| Error::PackageInfoPlistMissing)?;
 
-        Ok(Bundle::new(app_dir)?)
+        let app_rel = app_dir
+            .strip_prefix(&self.stage_dir)
+            .map_err(|_| Error::PackageInfoPlistMissing)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let app_map = path_map.scoped(&app_rel);
+
+        Ok(Bundle::new(app_dir)?.with_path_map(app_map))
+    }
+
+    /// Map between the entry names stored in the package and the names they
+    /// were written to on disk, relative to the stage directory.
+    pub fn path_map(&self) -> PathMap {
+        self.path_map
+            .get()
+            .map(|map| (**map).clone())
+            .unwrap_or_default()
     }
 
     pub fn get_archive_based_on_path(&self, path: &PathBuf) -> Result<PathBuf, Error> {
@@ -191,21 +218,24 @@ impl Package {
         let options = FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
         let payload_dir = self.stage_payload_dir;
+        let path_map = self.path_map.into_inner().unwrap_or_default();
 
         fn add_dir_to_zip(
             zip: &mut zip::ZipWriter<fs::File>,
             path: &PathBuf,
             prefix: &PathBuf,
             options: &FileOptions<'_, zip::write::ExtendedFileOptions>,
+            path_map: &PathMap,
         ) -> Result<(), Error> {
             for entry in fs::read_dir(path)? {
                 let entry = entry?;
                 let entry_path = entry.path();
-                let name = entry_path
+                let disk_name = entry_path
                     .strip_prefix(prefix)
                     .map_err(|_| Error::PackageInfoPlistMissing)?
                     .to_string_lossy()
                     .replace('\\', "/");
+                let name = path_map.original_for(&disk_name).to_string();
 
                 if entry_path.is_file() {
                     zip.start_file(&name, options.clone())?;
@@ -213,13 +243,13 @@ impl Package {
                     std::io::copy(&mut f, zip)?;
                 } else if entry_path.is_dir() {
                     zip.add_directory(&name, options.clone())?;
-                    add_dir_to_zip(zip, &entry_path, prefix, options)?;
+                    add_dir_to_zip(zip, &entry_path, prefix, options, path_map)?;
                 }
             }
             Ok(())
         }
 
-        add_dir_to_zip(&mut zip, &payload_dir, &self.stage_dir, &options)?;
+        add_dir_to_zip(&mut zip, &payload_dir, &self.stage_dir, &options, &path_map)?;
         zip.finish()?;
 
         Ok(zip_file_path)
@@ -286,5 +316,168 @@ impl Package {
 
         let new_settings = SignerOptions::new_for_app(app);
         *settings = new_settings;
+    }
+}
+
+/// Extract the archive, renaming entries the local filesystem cannot hold under
+/// their original name. Packages that need no renaming take the untouched fast
+/// path.
+fn extract_archive(archive: &mut ZipArchive<fs::File>, stage_dir: &Path) -> Result<PathMap, Error> {
+    if !cfg!(windows) {
+        // Other platforms can hold these names as they are.
+        archive.extract(stage_dir)?;
+        return Ok(PathMap::default());
+    }
+
+    let names: Vec<String> = (0..archive.len())
+        .map(|index| {
+            archive
+                .by_index(index)
+                .map(|entry| entry.name().to_string())
+        })
+        .collect::<Result<_, _>>()?;
+
+    let path_map = PathMap::from_archive_entries(&names).map_err(Error::Other)?;
+
+    if path_map.is_empty() {
+        archive.extract(stage_dir)?;
+        return Ok(path_map);
+    }
+
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index)?;
+        if entry.is_symlink() {
+            return Err(Error::Other(format!(
+                "package entry `{}` is a symlink, which cannot be preserved next to entries that must be renamed for this filesystem",
+                entry.name()
+            )));
+        }
+    }
+
+    fs::create_dir_all(stage_dir)?;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        if entry.enclosed_name().is_none() {
+            return Err(Error::Other(format!(
+                "unsupported archive path `{}`",
+                entry.name()
+            )));
+        }
+
+        let original_rel = entry.name().trim_end_matches('/').to_string();
+        let disk_rel = path_map.disk_for(&original_rel).to_string();
+        let out_path = disk_rel
+            .split('/')
+            .fold(stage_dir.to_path_buf(), |path, part| path.join(part));
+
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let mut out = fs::File::create(&out_path)?;
+        let copied = std::io::copy(&mut entry, &mut out)?;
+        drop(out);
+
+        let expected = entry.size();
+        let on_disk = fs::metadata(&out_path)?.len();
+        if copied != expected || on_disk != expected {
+            return Err(Error::Other(format!(
+                "extracted `{}` with {copied} bytes on disk as {on_disk}, expected {expected}",
+                entry.name()
+            )));
+        }
+    }
+
+    Ok(path_map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    const INFO_PLIST: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\"><dict>
+<key>CFBundleIdentifier</key><string>com.example.test</string>
+<key>CFBundleExecutable</key><string>Test</string>
+<key>CFBundleVersion</key><string>1</string>
+</dict></plist>";
+
+    fn write_test_ipa(path: &Path) {
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("Payload/Test.app/Info.plist", options)
+            .unwrap();
+        zip.write_all(INFO_PLIST).unwrap();
+        zip.add_directory("Payload/Test.app/apt/", options).unwrap();
+        zip.start_file("Payload/Test.app/apt/lib_1:0_arm.deb", options)
+            .unwrap();
+        zip.write_all(b"debdata").unwrap();
+        zip.start_file("Payload/Test.app/empty.bin", options)
+            .unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn colon_entry_keeps_its_content_and_name() {
+        let dir = env::temp_dir().join(format!("plume_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let ipa = dir.join("in.ipa");
+        write_test_ipa(&ipa);
+
+        let package = Package::new(ipa).unwrap();
+        let bundle = package.get_package_bundle().unwrap();
+
+        let disk_name = if cfg!(windows) {
+            "apt/lib_1_0_arm.deb"
+        } else {
+            "apt/lib_1:0_arm.deb"
+        };
+        assert_eq!(
+            fs::read(bundle.bundle_dir().join(disk_name)).unwrap(),
+            b"debdata"
+        );
+        assert_eq!(
+            fs::metadata(bundle.bundle_dir().join("empty.bin"))
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            bundle.path_map().original_for(disk_name),
+            "apt/lib_1:0_arm.deb"
+        );
+
+        // Retrying the extraction must produce the same tree.
+        let bundle = package.get_package_bundle().unwrap();
+        assert_eq!(
+            fs::read(bundle.bundle_dir().join(disk_name)).unwrap(),
+            b"debdata"
+        );
+
+        let exported = package
+            .get_archive_based_on_path(bundle.bundle_dir())
+            .unwrap();
+        let mut archive = ZipArchive::new(fs::File::open(&exported).unwrap()).unwrap();
+        let data = {
+            let mut entry = archive
+                .by_name("Payload/Test.app/apt/lib_1:0_arm.deb")
+                .unwrap();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            data
+        };
+        assert_eq!(data, b"debdata");
+        assert!(archive.by_name("Payload/Test.app/empty.bin").is_ok());
+
+        package.remove_package_stage();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

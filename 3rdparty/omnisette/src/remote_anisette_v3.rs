@@ -1,8 +1,10 @@
 // Implementing the SideStore Anisette v3 protocol
 
-use std::{collections::HashMap, fs, io::Cursor, path::PathBuf};
+use std::{collections::HashMap, fs, io::Cursor, path::PathBuf, time::Duration};
 
 use crate::adi_proxy::LOOKUP_CLIENT_INFO;
+use crate::anisette_headers_provider::AnisetteHeadersProvider;
+use crate::{AnisetteError, AnisetteServer};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose;
@@ -17,7 +19,8 @@ use std::fmt::Write;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use uuid::Uuid;
 
-use crate::{AnisetteError, anisette_headers_provider::AnisetteHeadersProvider};
+const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn plist_to_string<T: serde::Serialize>(value: &T) -> Result<String, plist::Error> {
     plist_to_buf(value).map(|val| String::from_utf8(val).unwrap())
@@ -58,7 +61,8 @@ where
 {
     let s: Data = Deserialize::deserialize(d)?;
     let s: Vec<u8> = s.into();
-    Ok(s.try_into().unwrap())
+    s.try_into()
+        .map_err(|_| <D::Error as serde::de::Error>::custom("keychain_identifier must be 16 bytes"))
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -72,8 +76,10 @@ fn base64_encode(data: &[u8]) -> String {
     general_purpose::STANDARD.encode(data)
 }
 
-fn base64_decode(data: &str) -> Vec<u8> {
-    general_purpose::STANDARD.decode(data.trim()).unwrap()
+fn base64_decode(data: &str) -> Result<Vec<u8>, AnisetteError> {
+    general_purpose::STANDARD
+        .decode(data.trim())
+        .map_err(|err| AnisetteError::InvalidResponse(format!("invalid base64: {err}")))
 }
 
 #[derive(Deserialize)]
@@ -124,9 +130,11 @@ impl AnisetteState {
         Uuid::from_bytes(self.keychain_identifier).to_string()
     }
 }
+
 pub struct AnisetteClient {
     client_info: AnisetteClientInfo,
     url: String,
+    http_client: Client,
 }
 
 #[derive(Serialize)]
@@ -177,24 +185,56 @@ impl AnisetteData {
     }
 }
 
+fn validate_remote_url(url: &str) -> Result<(), AnisetteError> {
+    if url.starts_with("https://") && url.len() > "https://".len() {
+        Ok(())
+    } else {
+        Err(AnisetteError::InvalidArgument(format!(
+            "remote anisette URL must use https: {url}"
+        )))
+    }
+}
+
 fn make_reqwest() -> Result<Client, AnisetteError> {
     Ok(ClientBuilder::new()
         .http1_title_case_headers()
         .danger_accept_invalid_certs(true) // TODO: pin the apple certificate
+        .connect_timeout(REMOTE_CONNECT_TIMEOUT)
+        .timeout(REMOTE_REQUEST_TIMEOUT)
+        .build()?)
+}
+
+fn make_remote_reqwest() -> Result<Client, AnisetteError> {
+    Ok(ClientBuilder::new()
+        .http1_title_case_headers()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(REMOTE_CONNECT_TIMEOUT)
+        .timeout(REMOTE_REQUEST_TIMEOUT)
         .build()?)
 }
 
 impl AnisetteClient {
     pub async fn new(url: String) -> Result<AnisetteClient, AnisetteError> {
-        let path = format!("{}/v3/client_info", url);
-        let http_client = make_reqwest()?;
-        let client_info = http_client
-            .get(path)
-            .send()
-            .await?
+        let url = url.trim_end_matches('/').to_string();
+        validate_remote_url(&url)?;
+        let http_client = make_remote_reqwest()?;
+        let path = format!("{url}/v3/client_info");
+        let response = http_client.get(path).send().await?;
+        if response.status().is_redirection() {
+            return Err(AnisetteError::InvalidResponse(format!(
+                "remote anisette server returned redirect: {}",
+                response.status()
+            )));
+        }
+        let client_info = response
+            .error_for_status()?
             .json::<AnisetteClientInfo>()
             .await?;
-        Ok(AnisetteClient { client_info, url })
+        Ok(AnisetteClient {
+            client_info,
+            url,
+            http_client,
+        })
     }
 
     fn build_apple_request(
@@ -218,7 +258,6 @@ impl AnisetteClient {
 
     pub async fn get_headers(&self, state: &AnisetteState) -> Result<AnisetteData, AnisetteError> {
         let path = format!("{}/v3/get_headers", self.url);
-        let http_client = make_reqwest()?;
 
         #[derive(Serialize)]
         struct GetHeadersBody {
@@ -235,50 +274,15 @@ impl AnisetteClient {
             ),
         };
 
-        #[derive(Deserialize)]
-        #[serde(tag = "result")]
-        enum AnisetteHeaders {
-            GetHeadersError {
-                message: String,
-            },
-            Headers {
-                #[serde(rename = "X-Apple-I-MD-M")]
-                machine_id: String,
-                #[serde(rename = "X-Apple-I-MD")]
-                one_time_password: String,
-                #[serde(rename = "X-Apple-I-MD-RINFO")]
-                routing_info: String,
-            },
+        let response = self.http_client.post(path).json(&body).send().await?;
+        if response.status().is_redirection() {
+            return Err(AnisetteError::InvalidResponse(format!(
+                "remote anisette server returned redirect: {}",
+                response.status()
+            )));
         }
-
-        let headers = http_client
-            .post(path)
-            .json(&body)
-            .send()
-            .await?
-            .json::<AnisetteHeaders>()
-            .await?;
-        match headers {
-            AnisetteHeaders::GetHeadersError { message } => {
-                if message.contains("-45061") {
-                    Err(AnisetteError::AnisetteNotProvisioned)
-                } else {
-                    panic!("Unknown error {}", message)
-                }
-            }
-            AnisetteHeaders::Headers {
-                machine_id,
-                one_time_password,
-                routing_info,
-            } => Ok(AnisetteData {
-                machine_id,
-                one_time_password,
-                routing_info,
-                device_description: self.client_info.client_info.clone(),
-                local_user_id: encode_hex(&state.md_lu()),
-                device_unique_identifier: state.device_id(),
-            }),
-        }
+        let body = response.text().await?;
+        parse_headers_response(&body, &self.client_info.client_info, state)
     }
 
     pub async fn provision(&self, state: &mut AnisetteState) -> Result<(), AnisetteError> {
@@ -297,29 +301,43 @@ impl AnisetteClient {
         let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
         let urls = protocol_val
             .as_dictionary()
-            .unwrap()
-            .get("urls")
-            .unwrap()
-            .as_dictionary()
-            .unwrap();
+            .and_then(|dict| dict.get("urls"))
+            .and_then(|value| value.as_dictionary())
+            .ok_or_else(|| {
+                AnisetteError::InvalidResponse("lookup response missing urls".to_string())
+            })?;
 
         let start_provisioning_url = urls
             .get("midStartProvisioning")
-            .unwrap()
-            .as_string()
-            .unwrap();
+            .and_then(|value| value.as_string())
+            .ok_or_else(|| {
+                AnisetteError::InvalidResponse(
+                    "lookup response missing midStartProvisioning".to_string(),
+                )
+            })?;
         let end_provisioning_url = urls
             .get("midFinishProvisioning")
-            .unwrap()
-            .as_string()
-            .unwrap();
+            .and_then(|value| value.as_string())
+            .ok_or_else(|| {
+                AnisetteError::InvalidResponse(
+                    "lookup response missing midFinishProvisioning".to_string(),
+                )
+            })?;
         debug!(
             "Got provisioning urls: {} and {}",
             start_provisioning_url, end_provisioning_url
         );
 
-        let provision_ws_url =
-            format!("{}/v3/provisioning_session", self.url).replace("https://", "wss://");
+        let provision_ws_url = self
+            .url
+            .strip_prefix("https://")
+            .map(|rest| format!("wss://{rest}/v3/provisioning_session"))
+            .ok_or_else(|| {
+                AnisetteError::InvalidArgument(format!(
+                    "remote anisette URL must use https: {}",
+                    self.url
+                ))
+            })?;
         let (mut connection, _) = connect_async(&provision_ws_url).await?;
 
         #[derive(Deserialize)]
@@ -327,134 +345,208 @@ impl AnisetteClient {
         enum ProvisionInput {
             GiveIdentifier,
             GiveStartProvisioningData,
-            GiveEndProvisioningData {
-                #[allow(dead_code)] // it's not even dead, rust just has problems
-                cpim: String,
-            },
-            ProvisioningSuccess {
-                #[allow(dead_code)] // it's not even dead, rust just has problems
-                adi_pb: String,
-            },
+            GiveEndProvisioningData { cpim: String },
+            ProvisioningSuccess { adi_pb: String },
         }
 
+        let mut provisioned = false;
         loop {
-            let Some(Ok(data)) = connection.next().await else {
-                continue;
-            };
-            if data.is_text() {
-                let txt = data.to_text().unwrap();
-                let msg: ProvisionInput = serde_json::from_str(txt)?;
-                match msg {
-                    ProvisionInput::GiveIdentifier => {
-                        #[derive(Serialize)]
-                        struct Identifier {
-                            identifier: String, // base64
-                        }
-                        let identifier = Identifier {
-                            identifier: base64_encode(&state.keychain_identifier),
-                        };
-                        connection
-                            .send(Message::Text(serde_json::to_string(&identifier)?.into()))
-                            .await?;
-                    }
-                    ProvisionInput::GiveStartProvisioningData => {
-                        let http_client = make_reqwest()?;
-                        let body_data = ProvisionBodyData {
-                            header: Dictionary::new(),
-                            request: Dictionary::new(),
-                        };
-                        let resp = self
-                            .build_apple_request(
-                                state,
-                                http_client.post(start_provisioning_url),
-                                &self.client_info.client_info,
-                            )
-                            .body(plist_to_string(&body_data)?)
-                            .send()
-                            .await?;
-                        let text = resp.text().await?;
-
-                        let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
-                        let spim = protocol_val
-                            .as_dictionary()
-                            .unwrap()
-                            .get("Response")
-                            .unwrap()
-                            .as_dictionary()
-                            .unwrap()
-                            .get("spim")
-                            .unwrap()
-                            .as_string()
-                            .unwrap();
-
-                        debug!("GiveStartProvisioningData");
-                        #[derive(Serialize)]
-                        struct Spim {
-                            spim: String, // base64
-                        }
-                        let spim = Spim {
-                            spim: spim.to_string(),
-                        };
-                        connection
-                            .send(Message::Text(serde_json::to_string(&spim)?.into()))
-                            .await?;
-                    }
-                    ProvisionInput::GiveEndProvisioningData { cpim } => {
-                        let http_client = make_reqwest()?;
-                        let body_data = ProvisionBodyData {
-                            header: Dictionary::new(),
-                            request: Dictionary::from_iter([("cpim", cpim)].into_iter()),
-                        };
-                        let resp = self
-                            .build_apple_request(
-                                state,
-                                http_client.post(end_provisioning_url),
-                                &self.client_info.client_info,
-                            )
-                            .body(plist_to_string(&body_data)?)
-                            .send()
-                            .await?;
-                        let text = resp.text().await?;
-
-                        let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
-                        let response = protocol_val
-                            .as_dictionary()
-                            .unwrap()
-                            .get("Response")
-                            .unwrap()
-                            .as_dictionary()
-                            .unwrap();
-
-                        debug!("GiveEndProvisioningData");
-
-                        #[derive(Serialize)]
-                        struct EndProvisioning<'t> {
-                            ptm: &'t str,
-                            tk: &'t str,
-                        }
-                        let end_provisioning = EndProvisioning {
-                            ptm: response.get("ptm").unwrap().as_string().unwrap(),
-                            tk: response.get("tk").unwrap().as_string().unwrap(),
-                        };
-                        connection
-                            .send(Message::Text(
-                                serde_json::to_string(&end_provisioning)?.into(),
-                            ))
-                            .await?;
-                    }
-                    ProvisionInput::ProvisioningSuccess { adi_pb } => {
-                        debug!("ProvisioningSuccess");
-                        state.adi_pb = Some(base64_decode(&adi_pb));
-                        connection.close(None).await?;
-                        break;
-                    }
+            let data = match connection.next().await {
+                Some(Ok(data)) => data,
+                Some(Err(err)) => return Err(AnisetteError::WsError(err)),
+                None => {
+                    return Err(AnisetteError::InvalidResponse(
+                        "provisioning connection closed before completion".to_string(),
+                    ));
                 }
-            } else if data.is_close() {
-                break;
+            };
+            if data.is_close() {
+                return Err(AnisetteError::InvalidResponse(
+                    "provisioning connection closed before completion".to_string(),
+                ));
+            }
+            if !data.is_text() {
+                continue;
+            }
+            let txt = data.to_text().map_err(|err| {
+                AnisetteError::InvalidResponse(format!("invalid provisioning message: {err}"))
+            })?;
+            let msg: ProvisionInput = serde_json::from_str(txt)?;
+            match msg {
+                ProvisionInput::GiveIdentifier => {
+                    #[derive(Serialize)]
+                    struct Identifier {
+                        identifier: String, // base64
+                    }
+                    let identifier = Identifier {
+                        identifier: base64_encode(&state.keychain_identifier),
+                    };
+                    connection
+                        .send(Message::Text(serde_json::to_string(&identifier)?.into()))
+                        .await?;
+                }
+                ProvisionInput::GiveStartProvisioningData => {
+                    let http_client = make_reqwest()?;
+                    let body_data = ProvisionBodyData {
+                        header: Dictionary::new(),
+                        request: Dictionary::new(),
+                    };
+                    let resp = self
+                        .build_apple_request(
+                            state,
+                            http_client.post(start_provisioning_url),
+                            &self.client_info.client_info,
+                        )
+                        .body(plist_to_string(&body_data)?)
+                        .send()
+                        .await?;
+                    let text = resp.text().await?;
+
+                    let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
+                    let spim = protocol_val
+                        .as_dictionary()
+                        .and_then(|dict| dict.get("Response"))
+                        .and_then(|value| value.as_dictionary())
+                        .and_then(|dict| dict.get("spim"))
+                        .and_then(|value| value.as_string())
+                        .ok_or_else(|| {
+                            AnisetteError::InvalidResponse(
+                                "start provisioning response missing spim".to_string(),
+                            )
+                        })?;
+
+                    debug!("GiveStartProvisioningData");
+                    #[derive(Serialize)]
+                    struct Spim {
+                        spim: String, // base64
+                    }
+                    let spim = Spim {
+                        spim: spim.to_string(),
+                    };
+                    connection
+                        .send(Message::Text(serde_json::to_string(&spim)?.into()))
+                        .await?;
+                }
+                ProvisionInput::GiveEndProvisioningData { cpim } => {
+                    let http_client = make_reqwest()?;
+                    let body_data = ProvisionBodyData {
+                        header: Dictionary::new(),
+                        request: Dictionary::from_iter([("cpim", cpim)].into_iter()),
+                    };
+                    let resp = self
+                        .build_apple_request(
+                            state,
+                            http_client.post(end_provisioning_url),
+                            &self.client_info.client_info,
+                        )
+                        .body(plist_to_string(&body_data)?)
+                        .send()
+                        .await?;
+                    let text = resp.text().await?;
+
+                    let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
+                    let response = protocol_val
+                        .as_dictionary()
+                        .and_then(|dict| dict.get("Response"))
+                        .and_then(|value| value.as_dictionary())
+                        .ok_or_else(|| {
+                            AnisetteError::InvalidResponse(
+                                "end provisioning response missing Response".to_string(),
+                            )
+                        })?;
+
+                    debug!("GiveEndProvisioningData");
+
+                    #[derive(Serialize)]
+                    struct EndProvisioning<'t> {
+                        ptm: &'t str,
+                        tk: &'t str,
+                    }
+                    let ptm = response
+                        .get("ptm")
+                        .and_then(|value| value.as_string())
+                        .ok_or_else(|| {
+                            AnisetteError::InvalidResponse(
+                                "end provisioning response missing ptm".to_string(),
+                            )
+                        })?;
+                    let tk = response
+                        .get("tk")
+                        .and_then(|value| value.as_string())
+                        .ok_or_else(|| {
+                            AnisetteError::InvalidResponse(
+                                "end provisioning response missing tk".to_string(),
+                            )
+                        })?;
+                    let end_provisioning = EndProvisioning { ptm, tk };
+                    connection
+                        .send(Message::Text(
+                            serde_json::to_string(&end_provisioning)?.into(),
+                        ))
+                        .await?;
+                }
+                ProvisionInput::ProvisioningSuccess { adi_pb } => {
+                    debug!("ProvisioningSuccess");
+                    state.adi_pb = Some(base64_decode(&adi_pb)?);
+                    provisioned = true;
+                    let _ = connection.close(None).await;
+                    break;
+                }
             }
         }
 
+        if !provisioned {
+            return Err(AnisetteError::InvalidResponse(
+                "provisioning did not complete".to_string(),
+            ));
+        }
+
         Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "result")]
+enum AnisetteHeadersResponse {
+    GetHeadersError {
+        message: String,
+    },
+    Headers {
+        #[serde(rename = "X-Apple-I-MD-M")]
+        machine_id: String,
+        #[serde(rename = "X-Apple-I-MD")]
+        one_time_password: String,
+        #[serde(rename = "X-Apple-I-MD-RINFO")]
+        routing_info: String,
+    },
+}
+
+fn parse_headers_response(
+    body: &str,
+    client_info: &str,
+    state: &AnisetteState,
+) -> Result<AnisetteData, AnisetteError> {
+    let headers: AnisetteHeadersResponse = serde_json::from_str(body)?;
+    match headers {
+        AnisetteHeadersResponse::GetHeadersError { message } => {
+            if message.contains("-45061") {
+                Err(AnisetteError::AnisetteNotProvisioned)
+            } else {
+                Err(AnisetteError::RemoteError(message))
+            }
+        }
+        AnisetteHeadersResponse::Headers {
+            machine_id,
+            one_time_password,
+            routing_info,
+        } => Ok(AnisetteData {
+            machine_id,
+            one_time_password,
+            routing_info,
+            device_description: client_info.to_string(),
+            local_user_id: encode_hex(&state.md_lu()),
+            device_unique_identifier: state.device_id(),
+        }),
     }
 }
 
@@ -462,7 +554,7 @@ pub struct RemoteAnisetteProviderV3 {
     client_url: String,
     client: Option<AnisetteClient>,
     pub state: Option<AnisetteState>,
-    configuration_path: PathBuf,
+    state_path: PathBuf,
     serial: String,
 }
 
@@ -472,13 +564,33 @@ impl RemoteAnisetteProviderV3 {
         configuration_path: PathBuf,
         serial: String,
     ) -> RemoteAnisetteProviderV3 {
+        Self::with_state_path(url, configuration_path.join("state.plist"), serial)
+    }
+
+    pub fn with_state_path(
+        url: String,
+        state_path: PathBuf,
+        serial: String,
+    ) -> RemoteAnisetteProviderV3 {
         RemoteAnisetteProviderV3 {
             client_url: url,
             client: None,
             state: None,
-            configuration_path,
+            state_path,
             serial,
         }
+    }
+
+    pub fn for_server(
+        server: AnisetteServer,
+        configuration_path: PathBuf,
+        serial: String,
+    ) -> RemoteAnisetteProviderV3 {
+        Self::with_state_path(
+            server.url().to_string(),
+            server.state_path(&configuration_path),
+            serial,
+        )
     }
 }
 
@@ -489,36 +601,48 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
         _skip_provisioning: bool,
     ) -> Result<HashMap<String, String>, AnisetteError> {
         if self.client.is_none() {
-            self.client = Some(AnisetteClient::new(self.client_url.clone()).await?);
+            let client = AnisetteClient::new(self.client_url.clone()).await?;
+            self.client = Some(client);
         }
-        let client = self.client.as_ref().unwrap();
+        let client = self.client.as_ref().ok_or(AnisetteError::Misc)?;
 
-        fs::create_dir_all(&self.configuration_path)?;
+        let state_path = self.state_path.clone();
+        if let Some(parent) = state_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
 
-        let config_path = self.configuration_path.join("state.plist");
         if self.state.is_none() {
-            self.state = Some(if let Ok(text) = plist::from_file(&config_path) {
-                text
-            } else {
-                AnisetteState::new()
+            let loaded: Result<AnisetteState, plist::Error> = plist::from_file(&state_path);
+            self.state = Some(match loaded {
+                Ok(state) => state,
+                Err(error) => {
+                    debug!(
+                        "Failed to load anisette state from {}: {}",
+                        state_path.display(),
+                        error
+                    );
+                    AnisetteState::new()
+                }
             });
         }
 
-        let state = self.state.as_mut().unwrap();
+        let state = self.state.as_mut().ok_or(AnisetteError::Misc)?;
         if !state.is_provisioned() {
             client.provision(state).await?;
-            plist::to_file_xml(&config_path, state)?;
+            plist::to_file_xml(&state_path, state)?;
         }
-        let data = match client.get_headers(&state).await {
+        let data = match client.get_headers(state).await {
             Ok(data) => data,
             Err(err) => {
                 if matches!(err, AnisetteError::AnisetteNotProvisioned) {
                     state.adi_pb = None;
                     client.provision(state).await?;
-                    plist::to_file_xml(config_path, state)?;
-                    client.get_headers(&state).await?
+                    plist::to_file_xml(&state_path, state)?;
+                    client.get_headers(state).await?
                 } else {
-                    panic!()
+                    return Err(err);
                 }
             }
         };
@@ -528,11 +652,16 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        AnisetteState, RemoteAnisetteProviderV3, base64_decode, parse_headers_response,
+        validate_remote_url,
+    };
     use crate::anisette_headers_provider::AnisetteHeadersProvider;
-    use crate::remote_anisette_v3::RemoteAnisetteProviderV3;
-    use crate::{AnisetteError, DEFAULT_ANISETTE_URL_V3};
+    use crate::{AnisetteError, AnisetteServer, DEFAULT_ANISETTE_URL_V3};
     use log::info;
+    use std::path::PathBuf;
 
+    #[ignore = "requires network access"]
     #[tokio::test]
     async fn fetch_anisette_remote_v3() -> Result<(), AnisetteError> {
         crate::tests::init_logger();
@@ -549,5 +678,138 @@ mod tests {
                 .await?
         );
         Ok(())
+    }
+
+    #[test]
+    fn remote_url_validation_requires_https() {
+        assert!(validate_remote_url("https://ani3.stikstore.app").is_ok());
+        assert!(matches!(
+            validate_remote_url("http://ani3.stikstore.app"),
+            Err(AnisetteError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_remote_url("https://"),
+            Err(AnisetteError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn provider_for_server_uses_selected_url_and_isolated_state() {
+        let base = PathBuf::from("anisette-state-base");
+        let stikstore = RemoteAnisetteProviderV3::for_server(
+            AnisetteServer::Stikstore,
+            base.clone(),
+            "0".into(),
+        );
+        let auto =
+            RemoteAnisetteProviderV3::for_server(AnisetteServer::Auto, base.clone(), "0".into());
+        let mac = RemoteAnisetteProviderV3::for_server(
+            AnisetteServer::JkcoxsonMac,
+            base.clone(),
+            "0".into(),
+        );
+        let sidestore = RemoteAnisetteProviderV3::for_server(
+            AnisetteServer::SideStore,
+            base.clone(),
+            "0".into(),
+        );
+        let jkcoxson = RemoteAnisetteProviderV3::for_server(
+            AnisetteServer::Jkcoxson,
+            base.clone(),
+            "0".into(),
+        );
+
+        assert_eq!(stikstore.client_url, "https://ani3.stikstore.app");
+        assert_eq!(auto.client_url, stikstore.client_url);
+        assert_eq!(auto.state_path, stikstore.state_path);
+        assert_eq!(mac.client_url, "https://mac-ani.jkcoxson.com");
+        assert_eq!(mac.state_path, base.join("state.plist"));
+        assert_eq!(sidestore.client_url, "https://new.ani.sidestore.io");
+        assert_eq!(jkcoxson.client_url, "https://ani.jkcoxson.com");
+
+        assert_ne!(sidestore.state_path, stikstore.state_path);
+        assert_ne!(jkcoxson.state_path, stikstore.state_path);
+        assert_ne!(sidestore.state_path, jkcoxson.state_path);
+        assert_ne!(mac.state_path, stikstore.state_path);
+    }
+
+    #[test]
+    fn header_response_errors_are_propagated() {
+        let state = AnisetteState::new();
+
+        let error = parse_headers_response("not json", "client", &state)
+            .expect_err("invalid JSON must fail");
+        assert!(matches!(error, AnisetteError::SerdeError(_)));
+
+        let error = parse_headers_response(
+            r#"{"result":"GetHeadersError","message":"server says no"}"#,
+            "client",
+            &state,
+        )
+        .expect_err("remote error must be propagated");
+        assert!(matches!(
+            error,
+            AnisetteError::RemoteError(message) if message == "server says no"
+        ));
+
+        let error = parse_headers_response(
+            r#"{"result":"GetHeadersError","message":"error -45061"}"#,
+            "client",
+            &state,
+        )
+        .expect_err("not provisioned error must be mapped");
+        assert!(matches!(error, AnisetteError::AnisetteNotProvisioned));
+
+        let data = parse_headers_response(
+            r#"{"result":"Headers","X-Apple-I-MD-M":"mid","X-Apple-I-MD":"otp","X-Apple-I-MD-RINFO":"17106176"}"#,
+            "client-info",
+            &state,
+        )
+        .expect("valid headers response");
+        let headers = data.get_headers("0".to_string());
+        assert_eq!(
+            headers.get("X-Apple-I-MD-M").map(String::as_str),
+            Some("mid")
+        );
+        assert_eq!(
+            headers.get("X-Mme-Client-Info").map(String::as_str),
+            Some("client-info")
+        );
+    }
+
+    #[test]
+    fn invalid_base64_is_an_error() {
+        assert!(matches!(
+            base64_decode("not base64!"),
+            Err(AnisetteError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn malformed_state_plist_returns_error() {
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>keychain_identifier</key>
+    <data>AQID</data>
+</dict>
+</plist>"#;
+        let result: Result<AnisetteState, plist::Error> = plist::from_bytes(plist.as_bytes());
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn insecure_url_fails_before_network() {
+        let mut provider = RemoteAnisetteProviderV3::new(
+            "http://127.0.0.1:9".to_string(),
+            PathBuf::from("unused-anisette-state"),
+            "0".to_string(),
+        );
+        let error = provider
+            .get_anisette_headers(false)
+            .await
+            .expect_err("http anisette URL must be rejected");
+        assert!(matches!(error, AnisetteError::InvalidArgument(_)));
     }
 }

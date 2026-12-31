@@ -11,12 +11,14 @@ use idevice::rsd::RsdHandshake;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdDevice};
 use idevice::utils::installation;
 use idevice::{IdeviceService, RemoteXpcClient};
-use plume_core::MobileProvision;
+use plume_core::{MobileProvision, PathMap};
 
 use crate::Error;
 use crate::options::SignerAppReal;
+use idevice::afc::AfcClient;
 use idevice::afc::opcode::AfcFopenMode;
 use idevice::house_arrest::HouseArrestClient;
+use idevice::provider::IdeviceProvider;
 use idevice::usbmuxd::UsbmuxdConnection;
 use plist::Value;
 
@@ -333,6 +335,22 @@ impl Device {
         F: FnMut(i32) -> Fut + Send + Clone + 'static,
         Fut: std::future::Future<Output = ()> + Send,
     {
+        self.install_app_with_path_map(app_path, &PathMap::default(), progress_callback)
+            .await
+    }
+
+    /// Install an app bundle, uploading entries under their original logical
+    /// names when the on-disk bundle was renamed according to `path_map`.
+    pub async fn install_app_with_path_map<F, Fut>(
+        &self,
+        app_path: &Path,
+        path_map: &PathMap,
+        progress_callback: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(i32) -> Fut + Send + Clone + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
         if self.usbmuxd_device.is_none() {
             return Err(Error::Other("Device is not connected via USB".to_string()));
         }
@@ -351,11 +369,209 @@ impl Device {
 
         let state = ();
 
-        installation::install_package_with_callback(&provider, app_path, None, callback, state)
+        if path_map.is_empty() {
+            installation::install_package_with_callback(
+                &provider, app_path, None, callback, state,
+            )
             .await?;
+            return Ok(());
+        }
+
+        let remote_package_path = upload_mapped_app(&provider, app_path, path_map).await?;
+        let mut inst = InstallationProxyClient::connect(&provider).await?;
+        let mut options = plist::Dictionary::new();
+        options.insert(
+            "PackageType".to_string(),
+            plist::Value::String("Developer".to_string()),
+        );
+
+        inst.upgrade_with_callback(
+            remote_package_path,
+            Some(plist::Value::Dictionary(options)),
+            callback,
+            state,
+        )
+        .await?;
 
         Ok(())
     }
+}
+
+pub const PUBLIC_STAGING_DIR: &str = "PublicStaging";
+
+/// A single app bundle entry to upload to the device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadEntry {
+    /// Path of the entry on the local disk.
+    pub local_path: PathBuf,
+    /// Logical path inside the `.app`, `/`-separated and using original names.
+    pub relative_path: String,
+    pub is_dir: bool,
+}
+
+/// Validate a logical path relative to the `.app` root before it is joined to a
+/// remote staging directory. Colons are allowed (original bundle names may
+/// contain them), but traversal and alternate separators are rejected.
+pub fn validate_remote_relative_path(relative_path: &str) -> Result<(), Error> {
+    if relative_path.is_empty()
+        || relative_path.starts_with('/')
+        || relative_path.contains('\\')
+        || relative_path.contains('\0')
+    {
+        return Err(Error::Other(format!(
+            "Unsafe upload path: {relative_path}"
+        )));
+    }
+
+    for component in relative_path.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(Error::Other(format!(
+                "Unsafe upload path: {relative_path}"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Build the AFC path for an entry inside a staging directory.
+pub fn staging_remote_path(staging_dir: &str, relative_path: &str) -> Result<String, Error> {
+    validate_remote_relative_path(relative_path)?;
+    let staging_dir = staging_dir.trim_end_matches('/');
+    if staging_dir.is_empty() {
+        return Err(Error::Other("Empty staging directory".to_string()));
+    }
+    Ok(format!("{staging_dir}/{relative_path}"))
+}
+
+/// Walk an on-disk app bundle and resolve each entry to its original logical
+/// `/`-separated path. Symlinks and other non-regular entries are rejected.
+pub fn collect_upload_entries(
+    app_dir: &Path,
+    path_map: &PathMap,
+) -> Result<Vec<UploadEntry>, Error> {
+    let root_metadata = std::fs::symlink_metadata(app_dir)?;
+    if root_metadata.file_type().is_symlink() {
+        return Err(Error::Other(format!(
+            "Refusing to upload symlinked app bundle: {}",
+            app_dir.display()
+        )));
+    }
+    if !root_metadata.file_type().is_dir() {
+        return Err(Error::Other(format!(
+            "App bundle is not a directory: {}",
+            app_dir.display()
+        )));
+    }
+
+    let mut entries = Vec::new();
+    collect_upload_entries_inner(app_dir, "", path_map, &mut entries)?;
+    Ok(entries)
+}
+
+fn collect_upload_entries_inner(
+    current_dir: &Path,
+    disk_relative: &str,
+    path_map: &PathMap,
+    entries: &mut Vec<UploadEntry>,
+) -> Result<(), Error> {
+    let mut children = std::fs::read_dir(current_dir)?
+        .collect::<Result<Vec<_>, std::io::Error>>()?;
+    children.sort_by_key(|entry| entry.file_name());
+
+    for child in children {
+        let name = child.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(Error::Other(format!(
+                "Non-UTF-8 entry in app bundle: {}",
+                child.path().display()
+            )));
+        };
+        let child_disk_relative = if disk_relative.is_empty() {
+            name.to_string()
+        } else {
+            format!("{disk_relative}/{name}")
+        };
+
+        let local_path = child.path();
+        let file_type = std::fs::symlink_metadata(&local_path)?.file_type();
+        if file_type.is_symlink() {
+            return Err(Error::Other(format!(
+                "Refusing to upload symlink: {}",
+                local_path.display()
+            )));
+        }
+        let is_dir = if file_type.is_dir() {
+            true
+        } else if file_type.is_file() {
+            false
+        } else {
+            return Err(Error::Other(format!(
+                "Refusing to upload non-regular file: {}",
+                local_path.display()
+            )));
+        };
+
+        let original_relative = path_map.original_for(&child_disk_relative);
+        validate_remote_relative_path(original_relative)?;
+        entries.push(UploadEntry {
+            local_path: local_path.clone(),
+            relative_path: original_relative.to_string(),
+            is_dir,
+        });
+
+        if is_dir {
+            collect_upload_entries_inner(
+                &local_path,
+                &child_disk_relative,
+                path_map,
+                entries,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn ensure_public_staging(afc: &mut AfcClient) -> Result<(), Error> {
+    match afc.get_file_info(PUBLIC_STAGING_DIR).await {
+        Ok(_) => Ok(()),
+        Err(_) => {
+            afc.mk_dir(PUBLIC_STAGING_DIR).await?;
+            Ok(())
+        }
+    }
+}
+
+async fn upload_mapped_app(
+    provider: &dyn IdeviceProvider,
+    app_path: &Path,
+    path_map: &PathMap,
+) -> Result<String, Error> {
+    let entries = collect_upload_entries(app_path, path_map)?;
+
+    let mut afc = AfcClient::connect(provider).await?;
+    ensure_public_staging(&mut afc).await?;
+
+    let staging_dir = format!(
+        "{PUBLIC_STAGING_DIR}/{}.app",
+        uuid::Uuid::new_v4().to_string().to_uppercase()
+    );
+    afc.mk_dir(staging_dir.as_str()).await?;
+
+    for entry in entries {
+        let remote_path = staging_remote_path(&staging_dir, &entry.relative_path)?;
+        if entry.is_dir {
+            afc.mk_dir(remote_path.as_str()).await?;
+        } else {
+            let data = tokio::fs::read(&entry.local_path).await?;
+            let mut fd = afc.open(remote_path.as_str(), AfcFopenMode::WrOnly).await?;
+            fd.write_entire(&data).await?;
+            fd.close().await?;
+        }
+    }
+
+    Ok(staging_dir)
 }
 
 fn get_app_name_from_info(info: &Value) -> Option<String> {
@@ -455,4 +671,171 @@ pub async fn install_app_mac(app_path: &PathBuf) -> Result<(), Error> {
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub async fn install_app_mac(_app_path: &PathBuf) -> Result<(), Error> {
     Ok(())
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "plume_device_upload_{}_{}",
+                label,
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn join_relative(base: &Path, relative: &str) -> PathBuf {
+        relative
+            .split('/')
+            .fold(base.to_path_buf(), |path, component| path.join(component))
+    }
+
+    #[test]
+    fn upload_entries_keep_full_names_with_colons() {
+        let temp = TempDir::new("colon");
+        let app = temp.0.join("Test.app");
+        std::fs::create_dir_all(&app).unwrap();
+
+        let archive_entries = [
+            "Info.plist",
+            "Data/file:name.txt",
+            "Frameworks/Lib:1.framework/Lib:1",
+        ];
+        let map = PathMap::from_archive_entries(archive_entries).unwrap();
+        assert!(!map.is_empty());
+
+        for original in archive_entries {
+            let disk_relative = map.disk_for(original);
+            let local = join_relative(&app, disk_relative);
+            if let Some(parent) = local.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&local, original.as_bytes()).unwrap();
+        }
+
+        let entries = collect_upload_entries(&app, &map).unwrap();
+        let by_relative: BTreeMap<&str, &UploadEntry> = entries
+            .iter()
+            .map(|entry| (entry.relative_path.as_str(), entry))
+            .collect();
+
+        for original in archive_entries {
+            let entry = by_relative
+                .get(original)
+                .unwrap_or_else(|| panic!("missing upload entry for `{original}`"));
+            assert!(!entry.is_dir);
+            assert_eq!(
+                std::fs::read(&entry.local_path).unwrap(),
+                original.as_bytes()
+            );
+        }
+
+        // A colon in an original name must survive the staging path unchanged
+        // instead of being truncated at `:`.
+        let colon_entry = by_relative.get("Data/file:name.txt").unwrap();
+        assert_eq!(colon_entry.relative_path, "Data/file:name.txt");
+        let remote = staging_remote_path("PublicStaging/TEST.app", &colon_entry.relative_path)
+            .unwrap();
+        assert_eq!(
+            remote,
+            "PublicStaging/TEST.app/Data/file:name.txt"
+        );
+        assert!(remote.ends_with("file:name.txt"));
+        assert!(!remote.ends_with("file"));
+
+        let nested = by_relative
+            .get("Frameworks/Lib:1.framework/Lib:1")
+            .unwrap();
+        assert_eq!(
+            nested.relative_path,
+            "Frameworks/Lib:1.framework/Lib:1"
+        );
+        let nested_remote =
+            staging_remote_path("PublicStaging/TEST.app", &nested.relative_path).unwrap();
+        assert_eq!(
+            nested_remote,
+            "PublicStaging/TEST.app/Frameworks/Lib:1.framework/Lib:1"
+        );
+
+        let dir_entry = by_relative
+            .get("Frameworks/Lib:1.framework")
+            .unwrap();
+        assert!(dir_entry.is_dir);
+    }
+
+    #[test]
+    fn upload_entries_reject_traversal_and_keep_colons() {
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../escape",
+            "Data/../../escape",
+            "Data//file",
+            "Data/./file",
+            "Data\\file",
+            "Data/file\0name",
+        ] {
+            assert!(
+                validate_remote_relative_path(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+            assert!(staging_remote_path("PublicStaging/TEST.app", bad).is_err());
+        }
+
+        for good in [
+            "Info.plist",
+            "Data/file:name.txt",
+            "Frameworks/Lib:1.framework/Lib:1",
+        ] {
+            assert!(
+                validate_remote_relative_path(good).is_ok(),
+                "expected `{good}` to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_entries_reject_symlinks() {
+        let temp = TempDir::new("symlink");
+        let app = temp.0.join("Test.app");
+        std::fs::create_dir_all(&app).unwrap();
+        let target = app.join("Info.plist");
+        std::fs::write(&target, b"plist").unwrap();
+
+        let link = app.join("linked.plist");
+        if !try_symlink_file(&target, &link) {
+            // Creating symlinks may require privileges on Windows.
+            return;
+        }
+
+        let error = collect_upload_entries(&app, &PathMap::default()).unwrap_err();
+        assert!(
+            error.to_string().contains("symlink"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn try_symlink_file(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn try_symlink_file(target: &Path, link: &Path) -> bool {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
 }

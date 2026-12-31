@@ -69,12 +69,12 @@ pub async fn execute(args: DeviceArgs) -> Result<()> {
 
     if let Some(app_path) = args.install {
         let mut app_path = app_path;
+        let mut extracted_bundle = None;
 
         if !app_path.is_dir() {
-            app_path = Package::new(app_path)?
-                .get_package_bundle()?
-                .bundle_dir()
-                .clone();
+            let bundle = Package::new(app_path)?.get_package_bundle()?;
+            app_path = bundle.bundle_dir().clone();
+            extracted_bundle = Some(bundle);
         }
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -85,11 +85,19 @@ pub async fn execute(args: DeviceArgs) -> Result<()> {
         }
 
         log::info!("Installing app at {:?} to device {}", app_path, device.name);
-        device
-            .install_app(&app_path, |progress| async move {
-                log::info!("{}", progress);
-            })
-            .await?;
+        if let Some(bundle) = &extracted_bundle {
+            device
+                .install_app_with_path_map(&app_path, bundle.path_map(), |progress| async move {
+                    log::info!("{}", progress);
+                })
+                .await?;
+        } else {
+            device
+                .install_app(&app_path, |progress| async move {
+                    log::info!("{}", progress);
+                })
+                .await?;
+        }
     }
 
     if args.pairing {

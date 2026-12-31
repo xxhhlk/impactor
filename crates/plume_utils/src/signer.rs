@@ -457,6 +457,15 @@ impl Signer {
             settings.set_entitlements_xml(SettingsScope::Main, entitlements_xml)?;
         }
 
+        let scoped_map = bundle.scoped_path_map();
+        if !scoped_map.is_empty() {
+            let overrides = scoped_map
+                .entries()
+                .map(|(original, disk)| (disk.to_string(), original.to_string()))
+                .collect();
+            settings.set_resource_path_overrides(overrides);
+        }
+
         UnifiedSigner::new(settings).sign_path_in_place(bundle.bundle_dir())?;
 
         Ok(())
@@ -475,5 +484,119 @@ impl Signer {
         settings.set_shallow(true);
 
         Ok(settings)
+    }
+}
+
+/// Regression test against a real package whose resources cannot be stored
+/// under their own names on Windows. Set `PLUME_REGRESSION_IPA` to an IPA that
+/// contains a `Payload/unc0ver.app/` entry with a `:` in its name to run it.
+#[cfg(test)]
+mod path_map_signing_tests {
+    use super::*;
+    use crate::Package;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::io::Read;
+    use std::path::PathBuf;
+    use zip::ZipArchive;
+
+    const APP_PREFIX: &str = "Payload/unc0ver.app/";
+
+    #[test]
+    fn renamed_entries_are_signed_and_exported_under_original_names() {
+        let Some(source) = std::env::var_os("PLUME_REGRESSION_IPA") else {
+            return;
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        runtime.block_on(async move {
+            let package = Package::new(PathBuf::from(source)).unwrap();
+            let bundle = package.get_package_bundle().unwrap();
+            let path_map = bundle.path_map().clone();
+
+            let options = SignerOptions {
+                mode: SignerMode::Adhoc,
+                ..Default::default()
+            };
+            let mut signer = Signer::new(None, options);
+            signer.modify_bundle(&bundle, &None).await.unwrap();
+            signer.sign_bundle(&bundle).await.unwrap();
+
+            let code_resources = plist::Value::from_file(
+                bundle
+                    .bundle_dir()
+                    .join("_CodeSignature")
+                    .join("CodeResources"),
+            )
+            .unwrap();
+            let files2 = code_resources
+                .as_dictionary()
+                .unwrap()
+                .get("files2")
+                .unwrap()
+                .as_dictionary()
+                .unwrap();
+
+            let mut renamed = Vec::new();
+            {
+                let mut original =
+                    ZipArchive::new(fs::File::open(package.package_file()).unwrap()).unwrap();
+                for index in 0..original.len() {
+                    let mut entry = original.by_index(index).unwrap();
+                    if entry.is_dir() {
+                        continue;
+                    }
+                    let name = entry.name().to_string();
+                    let Some(rel) = name.strip_prefix(APP_PREFIX) else {
+                        continue;
+                    };
+                    if !rel.contains(':') {
+                        continue;
+                    }
+                    let mut bytes = Vec::new();
+                    entry.read_to_end(&mut bytes).unwrap();
+
+                    let digest = Sha256::digest(&bytes);
+                    let digest: &[u8] = digest.as_ref();
+                    let record = files2
+                        .get(rel)
+                        .unwrap_or_else(|| panic!("CodeResources is missing {rel}"))
+                        .as_dictionary()
+                        .unwrap();
+                    assert_eq!(record.get("hash2").unwrap().as_data().unwrap(), digest);
+
+                    let disk_rel = path_map.disk_for(rel);
+                    assert_ne!(disk_rel, rel);
+                    assert_eq!(fs::read(bundle.bundle_dir().join(disk_rel)).unwrap(), bytes);
+
+                    renamed.push((rel.to_string(), bytes));
+                }
+            }
+            assert!(!renamed.is_empty(), "no renamed entries were found");
+            for (original_name, _) in &renamed {
+                let truncated = original_name.split(':').next().unwrap();
+                assert!(
+                    !files2.contains_key(truncated),
+                    "sealed under truncated name {truncated}"
+                );
+            }
+
+            let exported = package
+                .get_archive_based_on_path(bundle.bundle_dir())
+                .unwrap();
+            {
+                let mut archive = ZipArchive::new(fs::File::open(&exported).unwrap()).unwrap();
+                for (original_name, bytes) in &renamed {
+                    let mut entry = archive
+                        .by_name(&format!("{APP_PREFIX}{original_name}"))
+                        .unwrap_or_else(|_| panic!("export lost {original_name}"));
+                    let mut exported_bytes = Vec::new();
+                    entry.read_to_end(&mut exported_bytes).unwrap();
+                    assert_eq!(&exported_bytes, bytes);
+                }
+            }
+
+            package.remove_package_stage();
+        });
     }
 }

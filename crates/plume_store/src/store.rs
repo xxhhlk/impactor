@@ -1,9 +1,9 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use plume_core::Error;
+use plume_core::{AnisetteConfiguration, AnisetteServer, Error};
 
 use crate::{GsaAccount, RefreshDevice};
 
@@ -15,6 +15,8 @@ pub struct AccountStore {
     refreshes: HashMap<String, RefreshDevice>, // UDID -> RefreshDevice (apps?)
     #[serde(default)]
     locale: Option<String>, // None = system locale
+    #[serde(default)]
+    anisette_server: AnisetteServer,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -149,6 +151,31 @@ impl AccountStore {
         self.save_sync()
     }
 
+    pub fn anisette_server(&self) -> AnisetteServer {
+        self.anisette_server
+    }
+
+    pub fn set_anisette_server_sync(&mut self, server: AnisetteServer) -> Result<(), Error> {
+        self.anisette_server = server;
+        self.save_sync()
+    }
+
+    pub fn anisette_config(&self, data_path: PathBuf) -> AnisetteConfiguration {
+        AnisetteConfiguration::default()
+            .set_configuration_path(data_path)
+            .with_server(self.anisette_server)
+    }
+
+    pub fn load_anisette_config_sync(data_path: &Path) -> AnisetteConfiguration {
+        Self::load_sync(&Some(data_path.join("accounts.json")))
+            .unwrap_or_default()
+            .anisette_config(data_path.to_path_buf())
+    }
+
+    pub fn anisette_state_path(&self, data_path: &Path) -> PathBuf {
+        self.anisette_server.state_path(data_path)
+    }
+
     pub async fn accounts_add_from_session(
         &mut self,
         email: String,
@@ -223,5 +250,118 @@ impl AccountStore {
     pub fn remove_refresh_device_sync(&mut self, udid: &str) -> Result<(), Error> {
         self.refreshes.remove(udid);
         self.save_sync()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_store_path(label: &str) -> PathBuf {
+        let id = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("plume_store_{label}_{}_{}", std::process::id(), id));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create isolated temp directory");
+        dir.join("accounts.json")
+    }
+
+    fn cleanup_temp_store(path: &Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn legacy_store_defaults_to_auto_anisette_server() {
+        let path = temp_store_path("legacy_default");
+        std::fs::write(&path, r#"{"selected_account":null,"accounts":{}}"#).unwrap();
+
+        let store = AccountStore::load_sync(&Some(path.clone())).unwrap();
+        let data_path = path.parent().unwrap().to_path_buf();
+
+        assert_eq!(store.anisette_server(), AnisetteServer::Auto);
+        assert_eq!(
+            store.anisette_config(data_path).server(),
+            AnisetteServer::Auto
+        );
+        cleanup_temp_store(&path);
+    }
+
+    #[test]
+    fn anisette_server_persists_across_reloads() {
+        let path = temp_store_path("persist_server");
+        let mut store = AccountStore::load_sync(&Some(path.clone())).unwrap();
+        assert_eq!(store.anisette_server(), AnisetteServer::Auto);
+
+        for server in [
+            AnisetteServer::Stikstore,
+            AnisetteServer::JkcoxsonMac,
+            AnisetteServer::SideStore,
+            AnisetteServer::Jkcoxson,
+            AnisetteServer::Auto,
+        ] {
+            store.set_anisette_server_sync(server).unwrap();
+
+            let reloaded = AccountStore::load_sync(&Some(path.clone())).unwrap();
+            assert_eq!(reloaded.anisette_server(), server);
+        }
+
+        cleanup_temp_store(&path);
+    }
+
+    #[test]
+    fn anisette_config_uses_store_server_and_data_path() {
+        let path = temp_store_path("config_builder");
+        let data_path = path.parent().unwrap().join("data");
+        let mut store = AccountStore::load_sync(&Some(path.clone())).unwrap();
+        store
+            .set_anisette_server_sync(AnisetteServer::SideStore)
+            .unwrap();
+
+        let config = store.anisette_config(data_path.clone());
+
+        assert_eq!(config.configuration_path(), &data_path);
+        assert_eq!(config.server(), AnisetteServer::SideStore);
+        cleanup_temp_store(&path);
+    }
+
+    #[test]
+    fn load_anisette_config_sync_reads_persisted_server() {
+        let path = temp_store_path("load_config");
+        let data_path = path.parent().unwrap().to_path_buf();
+        let mut store = AccountStore::load_sync(&Some(path.clone())).unwrap();
+        store
+            .set_anisette_server_sync(AnisetteServer::JkcoxsonMac)
+            .unwrap();
+
+        let config = AccountStore::load_anisette_config_sync(&data_path);
+
+        assert_eq!(config.configuration_path(), &data_path);
+        assert_eq!(config.server(), AnisetteServer::JkcoxsonMac);
+        cleanup_temp_store(&path);
+    }
+
+    #[test]
+    fn anisette_state_path_targets_selected_server_only() {
+        let path = temp_store_path("state_path");
+        let data_path = path.parent().unwrap().join("data");
+        let mut store = AccountStore::load_sync(&Some(path.clone())).unwrap();
+        store
+            .set_anisette_server_sync(AnisetteServer::Stikstore)
+            .unwrap();
+
+        assert_eq!(
+            store.anisette_state_path(&data_path),
+            AnisetteServer::Stikstore.state_path(&data_path)
+        );
+        assert_ne!(
+            store.anisette_state_path(&data_path),
+            AnisetteServer::SideStore.state_path(&data_path)
+        );
+        cleanup_temp_store(&path);
     }
 }

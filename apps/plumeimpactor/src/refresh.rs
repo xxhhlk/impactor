@@ -4,9 +4,7 @@ use std::thread;
 use std::time::Duration;
 
 use chrono::Utc;
-use plume_core::{
-    AnisetteConfiguration, CertificateIdentity, MobileProvision, developer::DeveloperSession,
-};
+use plume_core::{CertificateIdentity, MobileProvision, developer::DeveloperSession};
 use plume_store::{AccountStore, RefreshDevice};
 use plume_utils::{Bundle, Device, Signer, SignerMode, SignerOptions};
 
@@ -174,7 +172,7 @@ impl RefreshDaemon {
         let session = DeveloperSession::new(
             account.adsid().clone(),
             account.xcode_gs_token().clone(),
-            AnisetteConfiguration::default().set_configuration_path(get_data_path()),
+            store.anisette_config(get_data_path()),
         )
         .await
         .map_err(|e| format!("Failed to create session: {}", e))?;
@@ -267,8 +265,9 @@ impl RefreshDaemon {
             .await
             .map_err(|e| format!("Failed to ensure device: {}", e))?;
 
-        let bundle =
-            Bundle::new(app.path.clone()).map_err(|e| format!("Failed to create bundle: {}", e))?;
+        let bundle = Bundle::new(app.path.clone())
+            .map_err(|e| format!("Failed to create bundle: {}", e))?
+            .with_path_map(app.path_map.clone());
 
         let options = SignerOptions {
             mode: SignerMode::Pem,
@@ -302,11 +301,11 @@ impl RefreshDaemon {
 
         if !device.is_mac {
             device
-                .install_app(&app.path, |_| async {})
+                .install_app_with_path_map(bundle.bundle_dir(), bundle.path_map(), |_| async {})
                 .await
                 .map_err(|e| format!("Failed to install app: {}", e))?;
         } else {
-            plume_utils::install_app_mac(&app.path)
+            plume_utils::install_app_mac(bundle.bundle_dir())
                 .await
                 .map_err(|e| format!("Failed to install app on Mac: {}", e))?;
         }
@@ -321,8 +320,9 @@ impl RefreshDaemon {
         session: &DeveloperSession,
         team_id: &str,
     ) -> Result<(), String> {
-        let bundle =
-            Bundle::new(app.path.clone()).map_err(|e| format!("Failed to create bundle: {}", e))?;
+        let bundle = Bundle::new(app.path.clone())
+            .map_err(|e| format!("Failed to create bundle: {}", e))?
+            .with_path_map(app.path_map.clone());
 
         let options = SignerOptions {
             mode: SignerMode::Pem,

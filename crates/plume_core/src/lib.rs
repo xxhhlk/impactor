@@ -4,9 +4,9 @@ mod utils;
 
 pub use apple_codesign::{AppleCodesignError, SettingsScope, SigningSettings, UnifiedSigner};
 
-pub use omnisette::AnisetteConfiguration;
+pub use omnisette::{AnisetteConfiguration, AnisetteServer};
 
-pub use utils::{CertificateIdentity, MachO, MachOExt, MobileProvision};
+pub use utils::{CertificateIdentity, MachO, MachOExt, MobileProvision, PathMap};
 
 use thiserror::Error as ThisError;
 #[derive(Debug, ThisError)]

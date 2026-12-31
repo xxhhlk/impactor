@@ -1125,6 +1125,14 @@ impl CodeResourcesBuilder {
                 .to_string_lossy()
                 .replace('\\', "/");
             let rel_path_normalized = normalized_resources_path(rel_path);
+            // Entries renamed on disk are sealed under their original name: the
+            // manifest has to describe the bundle as it exists on the device.
+            let original_rel_normalized = context
+                .settings
+                .resource_path_overrides()
+                .get(&rel_path_normalized)
+                .cloned()
+                .unwrap_or_else(|| rel_path_normalized.clone());
 
             let file_name = rel_path
                 .file_name()
@@ -1139,7 +1147,7 @@ impl CodeResourcesBuilder {
             }
 
             // Rules version 2.
-            if let Some(rule) = find_rule(&self.rules2, rel_path) {
+            if let Some(rule) = find_rule(&self.rules2, &original_rel_normalized) {
                 debug!(
                     "{}:{} matches rules2 {:?}",
                     bundle_root.display(),
@@ -1158,7 +1166,7 @@ impl CodeResourcesBuilder {
                             self.seal_rules2_nested_bundle(
                                 path,
                                 rel_path,
-                                &rel_path_normalized,
+                                &original_rel_normalized,
                                 rule.optional,
                                 &context.dest_dir,
                             )?;
@@ -1189,7 +1197,7 @@ impl CodeResourcesBuilder {
                             self.seal_rules2_nested_macho(
                                 path,
                                 rel_path,
-                                &rel_path_normalized,
+                                &original_rel_normalized,
                                 &root_rel_path_normalized,
                                 context,
                                 rule.optional,
@@ -1212,7 +1220,7 @@ impl CodeResourcesBuilder {
                         self.seal_rules2_file(
                             path,
                             rel_path,
-                            &rel_path_normalized,
+                            &original_rel_normalized,
                             &root_rel_path_normalized,
                             rule.omit,
                             rule.optional,
@@ -1231,7 +1239,7 @@ impl CodeResourcesBuilder {
                     self.seal_rules2_symlink(
                         path,
                         rel_path,
-                        &rel_path_normalized,
+                        &original_rel_normalized,
                         rule.omit,
                         context,
                     )?;
@@ -1251,7 +1259,7 @@ impl CodeResourcesBuilder {
 
             // Now rules version 1. Only regular files can be sealed. Version
             // 1 does not support nested signatures nor symlinks.
-            if let Some(rule) = find_rule(&self.rules, rel_path) {
+            if let Some(rule) = find_rule(&self.rules, &original_rel_normalized) {
                 debug!(
                     "{}:{} matches rules rule {:?}",
                     bundle_root.display(),
@@ -1264,7 +1272,7 @@ impl CodeResourcesBuilder {
                         continue;
                     }
 
-                    self.seal_rules1_file(path, &rel_path_normalized, rule)?;
+                    self.seal_rules1_file(path, &original_rel_normalized, rule)?;
                 }
             }
         }

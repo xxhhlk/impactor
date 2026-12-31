@@ -682,14 +682,24 @@ impl SingleBundleSigner {
         // be handled last. We add an exclusion rule to prevent the directory walker
         // from touching this file.
         if let Some(main_exe) = &main_exe {
+            let normalized_main_exe = normalized_resources_path(main_exe.relative_path());
             // Also seal the resources normalized path, just in case it is different.
             resources_builder.add_exclusion_rule(
-                CodeResourcesRule::new(format!(
-                    "^{}$",
-                    regex::escape(&normalized_resources_path(main_exe.relative_path()))
-                ))?
-                .exclude(),
+                CodeResourcesRule::new(format!("^{}$", regex::escape(&normalized_main_exe)))?
+                    .exclude(),
             );
+
+            // The walker matches rules against the original name, so the same
+            // executable needs excluding under the name it had before being
+            // renamed to fit the local filesystem.
+            if let Some(original_main_exe) =
+                settings.resource_path_overrides().get(&normalized_main_exe)
+            {
+                resources_builder.add_exclusion_rule(
+                    CodeResourcesRule::new(format!("^{}$", regex::escape(original_main_exe)))?
+                        .exclude(),
+                );
+            }
         }
 
         let mut context = BundleSigningContext {

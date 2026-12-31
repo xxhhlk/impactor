@@ -415,6 +415,7 @@ mod tests {
     use std::path::PathBuf;
 
     #[cfg(not(feature = "async"))]
+    #[ignore = "requires network access"]
     #[test]
     fn fetch_anisette_ssc() -> Result<(), AnisetteError> {
         crate::tests::init_logger();
@@ -431,6 +432,7 @@ mod tests {
     }
 
     #[cfg(feature = "async")]
+    #[ignore = "requires network access"]
     #[tokio::test]
     async fn fetch_anisette_ssc_async() -> Result<(), AnisetteError> {
         crate::tests::init_logger();

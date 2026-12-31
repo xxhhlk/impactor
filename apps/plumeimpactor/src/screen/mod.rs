@@ -8,10 +8,10 @@ mod windows;
 use std::collections::VecDeque;
 
 use iced::Length::Fill;
-use iced::widget::operation::{focus_next,focus_previous};
-use iced::widget::{button, column, container, pick_list, row, stack, text};
 use iced::event::{self, Event, Status};
 use iced::keyboard::{self, Key, key};
+use iced::widget::operation::{focus_next, focus_previous};
+use iced::widget::{button, column, container, pick_list, row, stack, text};
 use iced::window;
 use iced::{Element, Subscription, Task};
 
@@ -37,7 +37,9 @@ pub enum Message {
     NavigateToScreen(ImpactorScreenType),
     NextScreen,
     PreviousScreen,
-    TabPressed { shift: bool },
+    TabPressed {
+        shift: bool,
+    },
 
     // Device management
     ComboBoxSelected(String),
@@ -610,6 +612,32 @@ impl Impactor {
                             }
                             Task::none()
                         }
+                        settings::Message::SelectAnisetteServer(server) => {
+                            if let Some(store) = &mut self.account_store {
+                                if let Err(err) = store.set_anisette_server_sync(server) {
+                                    log::error!("Failed to persist Anisette server: {err}");
+                                }
+                            }
+                            Task::none()
+                        }
+                        settings::Message::ResetAnisetteData => {
+                            if let Some(store) = &self.account_store {
+                                let path = store.anisette_state_path(&defaults::get_data_path());
+                                match std::fs::remove_file(&path) {
+                                    Ok(()) => {
+                                        log::info!("Reset Anisette data at {:?}", path);
+                                    }
+                                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                                    Err(err) => {
+                                        log::error!(
+                                            "Failed to reset Anisette data at {:?}: {err}",
+                                            path
+                                        );
+                                    }
+                                }
+                            }
+                            Task::none()
+                        }
                         _ => screen.update(msg).map(Message::SettingsScreen),
                     }
                 } else {
@@ -831,7 +859,9 @@ impl Impactor {
                     ..
                 }),
                 Status::Ignored,
-            ) => Some(Message::TabPressed { shift: modifiers.shift() }),
+            ) => Some(Message::TabPressed {
+                shift: modifiers.shift(),
+            }),
             _ => None,
         });
 

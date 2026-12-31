@@ -3,11 +3,13 @@ use plist::Value;
 mod certificate;
 #[cfg(feature = "tweaks")]
 mod macho;
+mod path_map;
 mod provision;
 
 pub use certificate::CertificateIdentity;
 #[cfg(feature = "tweaks")]
 pub use macho::{MachO, MachOExt};
+pub use path_map::PathMap;
 pub use provision::MobileProvision;
 
 pub const TEAM_ID_REGEX: &str = r"^[A-Z0-9]{10}\.";

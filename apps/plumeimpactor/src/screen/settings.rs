@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use iced::widget::{button, checkbox, column, container, pick_list, row, scrollable, text};
 use iced::{Alignment, Element, Fill, Task};
+use plume_core::AnisetteServer;
 use plume_store::AccountStore;
 use rust_i18n::t;
 
@@ -30,7 +31,39 @@ pub enum Message {
     TeamsLoaded(String, Vec<Team>),
     ToggleAutoStart(bool),
     SelectLocale(Option<String>),
+    SelectAnisetteServer(AnisetteServer),
     ResetAnisetteData,
+}
+
+const ANISETTE_SERVERS: [AnisetteServer; 5] = [
+    AnisetteServer::Auto,
+    AnisetteServer::Stikstore,
+    AnisetteServer::JkcoxsonMac,
+    AnisetteServer::SideStore,
+    AnisetteServer::Jkcoxson,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AnisetteServerChoice(AnisetteServer);
+
+impl AnisetteServerChoice {
+    fn server(self) -> AnisetteServer {
+        self.0
+    }
+}
+
+impl std::fmt::Display for AnisetteServerChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            AnisetteServer::Auto => write!(f, "{}", t!("settings_anisette_server_auto")),
+            AnisetteServer::Stikstore => write!(f, "{}", t!("settings_anisette_server_stikstore")),
+            AnisetteServer::JkcoxsonMac => {
+                write!(f, "{}", t!("settings_anisette_server_jkcoxson_mac"))
+            }
+            AnisetteServer::SideStore => write!(f, "{}", t!("settings_anisette_server_sidestore")),
+            AnisetteServer::Jkcoxson => write!(f, "{}", t!("settings_anisette_server_jkcoxson")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,11 +125,7 @@ impl SettingsScreen {
             Message::ToggleAutoStart(_) => Task::none(),
             Message::SelectTeam(_, _) => Task::none(),
             Message::SelectLocale(_) => Task::none(),
-            Message::ResetAnisetteData => {
-                let path = crate::defaults::get_data_path().join("state.plist");
-                let _ = std::fs::remove_file(path);
-                Task::none()
-            }
+            Message::SelectAnisetteServer(_) => Task::none(),
             _ => Task::none(),
         }
     }
@@ -201,16 +230,8 @@ impl SettingsScreen {
         let auto_start_enabled = crate::startup::auto_start_enabled();
         content = content.push(self.view_auto_start_toggle(auto_start_enabled));
         content = content.push(self.view_language_picker(selected_locale));
+        content = content.push(self.view_anisette_settings(store.anisette_server()));
         content = content.push(self.view_account_buttons(selected_index));
-        content = content.push(
-            button(appearance::icon_text(
-                appearance::MINUS,
-                t!("settings_reset_adi"),
-                None,
-            ))
-            .on_press(Message::ResetAnisetteData)
-            .style(appearance::s_button),
-        );
 
         content.into()
     }
@@ -249,6 +270,39 @@ impl SettingsScreen {
         column![text(t!("settings_language")), picker]
             .spacing(appearance::THEME_PADDING)
             .into()
+    }
+
+    fn view_anisette_settings<'a>(
+        &'a self,
+        selected_server: AnisetteServer,
+    ) -> Element<'a, Message> {
+        let choices: Vec<_> = ANISETTE_SERVERS
+            .iter()
+            .copied()
+            .map(AnisetteServerChoice)
+            .collect();
+
+        let picker = pick_list(
+            choices,
+            Some(AnisetteServerChoice(selected_server)),
+            |choice: AnisetteServerChoice| Message::SelectAnisetteServer(choice.server()),
+        )
+        .style(appearance::s_pick_list);
+
+        column![
+            text(t!("settings_anisette_server")),
+            picker,
+            text(t!("settings_anisette_server_note")).size(12),
+            button(appearance::icon_text(
+                appearance::MINUS,
+                t!("settings_reset_adi"),
+                None,
+            ))
+            .on_press(Message::ResetAnisetteData)
+            .style(appearance::s_button),
+        ]
+        .spacing(appearance::THEME_PADDING)
+        .into()
     }
 
     fn view_account_buttons(&self, selected_index: Option<usize>) -> Element<'_, Message> {

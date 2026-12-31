@@ -5,6 +5,8 @@ use goblin::mach::{
     header::{MH_MAGIC, MH_MAGIC_64},
 };
 use plist::Value;
+use plume_core::PathMap;
+use std::sync::Arc;
 use std::{fs, path::PathBuf};
 
 #[derive(Debug, Clone)]
@@ -12,6 +14,8 @@ pub struct Bundle {
     bundle_dir: PathBuf,
     bundle_type: BundleType,
     info_plist_path: PathBuf,
+    path_map: Arc<PathMap>,
+    app_root: PathBuf,
 }
 
 impl Bundle {
@@ -33,7 +37,36 @@ impl Bundle {
             bundle_dir: path,
             bundle_type,
             info_plist_path,
+            path_map: Arc::new(PathMap::default()),
+            app_root: PathBuf::new(),
         })
+    }
+
+    /// Attach the rename map of the app bundle this bundle lives in. The map is
+    /// keyed relative to `bundle_dir` of the bundle it is attached to.
+    pub fn with_path_map(mut self, path_map: PathMap) -> Self {
+        self.app_root = self.bundle_dir.clone();
+        self.path_map = Arc::new(path_map);
+        self
+    }
+
+    /// The rename map this bundle was created with, keyed relative to the top
+    /// app bundle's directory (`on-disk path -> original path`).
+    pub fn path_map(&self) -> &PathMap {
+        &self.path_map
+    }
+
+    /// The rename map of this bundle only, keyed relative to its own directory.
+    pub fn scoped_path_map(&self) -> PathMap {
+        if self.path_map.is_empty() {
+            return PathMap::default();
+        }
+        let disk_rel = self
+            .bundle_dir
+            .strip_prefix(&self.app_root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        self.path_map.scoped(&disk_rel)
     }
 
     pub fn bundle_dir(&self) -> &PathBuf {
@@ -45,7 +78,7 @@ impl Bundle {
     }
 
     pub fn collect_nested_bundles(&self) -> Result<Vec<Bundle>, Error> {
-        collect_embeded_bundles_from_dir(&self.bundle_dir)
+        collect_embeded_bundles_from_dir(&self.bundle_dir, &self.path_map, &self.app_root)
     }
 
     pub fn collect_bundles_sorted(&self) -> Result<Vec<Bundle>, Error> {
@@ -181,7 +214,11 @@ impl PlistInfoTrait for Bundle {
     }
 }
 
-fn collect_embeded_bundles_from_dir(dir: &PathBuf) -> Result<Vec<Bundle>, Error> {
+fn collect_embeded_bundles_from_dir(
+    dir: &PathBuf,
+    path_map: &Arc<PathMap>,
+    app_root: &PathBuf,
+) -> Result<Vec<Bundle>, Error> {
     let mut bundles = Vec::new();
 
     fn is_bundle_dir(name: &str) -> bool {
@@ -212,12 +249,16 @@ fn collect_embeded_bundles_from_dir(dir: &PathBuf) -> Result<Vec<Bundle>, Error>
                     bundle_dir: path,
                     bundle_type: BundleType::Dylib,
                     info_plist_path: PathBuf::new(), // Empty for dylibs
+                    path_map: path_map.clone(),
+                    app_root: app_root.clone(),
                 });
                 continue;
             }
 
             if is_bundle_dir(name) {
-                if let Ok(bundle) = Bundle::new(&path) {
+                if let Ok(mut bundle) = Bundle::new(&path) {
+                    bundle.path_map = path_map.clone();
+                    bundle.app_root = app_root.clone();
                     bundles.push(bundle.clone());
 
                     if bundle.bundle_type != BundleType::App {
@@ -231,7 +272,8 @@ fn collect_embeded_bundles_from_dir(dir: &PathBuf) -> Result<Vec<Bundle>, Error>
         }
 
         if path.is_dir() {
-            if let Ok(mut sub_bundles) = collect_embeded_bundles_from_dir(&path) {
+            if let Ok(mut sub_bundles) = collect_embeded_bundles_from_dir(&path, path_map, app_root)
+            {
                 bundles.append(&mut sub_bundles);
             }
         }

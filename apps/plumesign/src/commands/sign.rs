@@ -170,7 +170,7 @@ pub async fn execute(args: SignArgs) -> Result<()> {
             if args.mac {
                 plume_utils::install_app_mac(&bundle.bundle_dir()).await?;
             } else {
-                dev.install_app(bundle.bundle_dir(), |progress| async move {
+                dev.install_app_with_path_map(bundle.bundle_dir(), bundle.path_map(), |progress| async move {
                     log::info!("Installation progress: {}%", progress);
                 })
                 .await?;
@@ -178,7 +178,7 @@ pub async fn execute(args: SignArgs) -> Result<()> {
 
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             {
-                dev.install_app(bundle.bundle_dir(), |progress| async move {
+                dev.install_app_with_path_map(bundle.bundle_dir(), bundle.path_map(), |progress| async move {
                     log::info!("Installation progress: {}%", progress);
                 })
                 .await?;
@@ -192,7 +192,7 @@ pub async fn execute(args: SignArgs) -> Result<()> {
 
         if let Some(dev) = device {
             log::info!("Installing to device: {}", dev.name);
-            dev.install_app(bundle.bundle_dir(), |progress| async move {
+            dev.install_app_with_path_map(bundle.bundle_dir(), bundle.path_map(), |progress| async move {
                 log::info!("Installation progress: {}%", progress);
             })
             .await?;

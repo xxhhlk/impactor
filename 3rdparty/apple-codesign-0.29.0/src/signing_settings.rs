@@ -304,6 +304,9 @@ pub struct SigningSettings<'key> {
     path_exclusion_patterns: Vec<Pattern>,
     shallow: bool,
     for_notarization: bool,
+    // Normalized bundle-relative path on disk -> original path, for entries whose
+    // names had to change to be representable on the local filesystem.
+    resource_path_overrides: BTreeMap<String, String>,
 
     // Scope-specific settings.
     // These are BTreeMap so when we filter the keys, keys with higher precedence come
@@ -325,6 +328,17 @@ pub struct SigningSettings<'key> {
 }
 
 impl<'key> SigningSettings<'key> {
+    /// Set the bundle-relative `on-disk path -> original path` map used when
+    /// naming entries in `CodeResources`. Keys and values must be normalized
+    /// with `/` separators; only renamed entries need to be present.
+    pub fn set_resource_path_overrides(&mut self, overrides: BTreeMap<String, String>) {
+        self.resource_path_overrides = overrides;
+    }
+
+    pub fn resource_path_overrides(&self) -> &BTreeMap<String, String> {
+        &self.resource_path_overrides
+    }
+
     /// Obtain the signing key to use.
     pub fn signing_key(&self) -> Option<(&'key dyn KeyInfoSigner, &CapturedX509Certificate)> {
         self.signing_key.as_ref().map(|(key, cert)| (*key, cert))
@@ -1274,6 +1288,7 @@ impl<'key> SigningSettings<'key> {
             path_exclusion_patterns: self.path_exclusion_patterns.clone(),
             shallow: self.shallow,
             for_notarization: self.for_notarization,
+            resource_path_overrides: self.resource_path_overrides.clone(),
             digest_type: self
                 .digest_type
                 .clone()
