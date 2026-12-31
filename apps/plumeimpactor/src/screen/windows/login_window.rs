@@ -94,6 +94,7 @@ impl LoginWindow {
                 self.login_error = None;
                 self.two_factor_error = None;
                 let email = self.email.trim().to_string();
+                log::info!("Starting login for {email}");
                 let password = self.password.clone();
                 self.password.clear();
 
@@ -103,6 +104,11 @@ impl LoginWindow {
                 Task::run(Self::perform_login(email, password, rx), |msg| msg)
             }
             Message::RequestTwoFactor { sms, phones } => {
+                log::info!(
+                    "Two-factor authentication required ({}, {} trusted phone number(s))",
+                    if sms { "SMS" } else { "trusted device" },
+                    phones.len()
+                );
                 self.show_two_factor = true;
                 self.is_logging_in = false;
                 self.two_factor_is_sms = sms;
@@ -121,6 +127,7 @@ impl LoginWindow {
                 }
             }
             Message::LoginSuccess(account) => {
+                log::info!("Login succeeded for {}", account.email());
                 self.login_error = None;
                 let path = crate::defaults::get_data_path().join("accounts.json");
 
@@ -139,6 +146,7 @@ impl LoginWindow {
                 }
             }
             Message::LoginFailed(error) => {
+                log::error!("Login failed: {error}");
                 self.is_logging_in = false;
                 if self.show_two_factor {
                     self.two_factor_error = Some(error);
@@ -163,6 +171,7 @@ impl LoginWindow {
                     return Task::none();
                 }
 
+                log::info!("Submitting two-factor verification code");
                 if let Some(tx) = &self.two_factor_tx {
                     let _ = tx.send(Ok(TwoFactorAction::SubmitCode(code)));
                 }
@@ -170,6 +179,7 @@ impl LoginWindow {
                 Task::none()
             }
             Message::SendCodeViaSms(phone_id) => {
+                log::info!("Requesting two-factor code via SMS for phone id {phone_id}");
                 if let Some(tx) = &self.two_factor_tx {
                     let _ = tx.send(Ok(TwoFactorAction::SendSms(phone_id)));
                 }
@@ -178,6 +188,7 @@ impl LoginWindow {
                 Task::none()
             }
             Message::TwoFactorCancel => {
+                log::info!("Two-factor authentication cancelled by user");
                 if let Some(tx) = self.two_factor_tx.take() {
                     let _ = tx.send(Err("Cancelled".to_string()));
                 }
@@ -347,6 +358,10 @@ impl LoginWindow {
 
                     let data_path = crate::defaults::get_data_path();
                     let anisette_config = AccountStore::load_anisette_config_sync(&data_path);
+                    log::info!(
+                        "Login for {email_clone} uses Anisette server {:?}",
+                        anisette_config.server()
+                    );
 
                     let account_result = rt.block_on(Account::login(
                         || Ok((email_clone.clone(), password.clone())),
@@ -360,8 +375,16 @@ impl LoginWindow {
                             let _ = bridge_tx.send(Message::RequestTwoFactor { sms, phones });
 
                             match two_factor_rx.recv() {
-                                Ok(result) => result,
-                                Err(_) => Err("Two-factor authentication cancelled".to_string()),
+                                Ok(result) => {
+                                    if let Err(err) = &result {
+                                        log::warn!("Two-factor authentication input failed: {err}");
+                                    }
+                                    result
+                                }
+                                Err(_) => {
+                                    log::warn!("Two-factor authentication input channel closed");
+                                    Err("Two-factor authentication cancelled".to_string())
+                                }
                             }
                         },
                         anisette_config,
@@ -374,7 +397,12 @@ impl LoginWindow {
                                 account,
                             )) {
                                 Ok(gsa) => Message::LoginSuccess(gsa),
-                                Err(e) => Message::LoginFailed(e.to_string()),
+                                Err(e) => {
+                                    log::error!(
+                                        "Failed to store session for {email_clone}: {e}"
+                                    );
+                                    Message::LoginFailed(e.to_string())
+                                }
                             }
                         }
                         Err(e) => Message::LoginFailed(e.to_string()),

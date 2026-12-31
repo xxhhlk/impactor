@@ -22,6 +22,15 @@ use uuid::Uuid;
 const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn body_snippet(body: &str) -> String {
+    let trimmed = body.trim();
+    let mut snippet: String = trimmed.chars().take(400).collect();
+    if trimmed.chars().count() > 400 {
+        snippet.push_str("...");
+    }
+    snippet
+}
+
 fn plist_to_string<T: serde::Serialize>(value: &T) -> Result<String, plist::Error> {
     plist_to_buf(value).map(|val| String::from_utf8(val).unwrap())
 }
@@ -296,32 +305,44 @@ impl AnisetteClient {
             )
             .send()
             .await?;
+        let status = resp.status();
         let text = resp.text().await?;
+        debug!("GSA lookup returned HTTP {status}: {}", body_snippet(&text));
 
-        let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
+        let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str())).map_err(|err| {
+            AnisetteError::InvalidResponse(format!(
+                "lookup response from GSA (HTTP {status}) is not a plist ({err}): {}",
+                body_snippet(&text)
+            ))
+        })?;
         let urls = protocol_val
             .as_dictionary()
             .and_then(|dict| dict.get("urls"))
             .and_then(|value| value.as_dictionary())
             .ok_or_else(|| {
-                AnisetteError::InvalidResponse("lookup response missing urls".to_string())
+                AnisetteError::InvalidResponse(format!(
+                    "lookup response missing urls (HTTP {status}): {}",
+                    body_snippet(&text)
+                ))
             })?;
 
         let start_provisioning_url = urls
             .get("midStartProvisioning")
             .and_then(|value| value.as_string())
             .ok_or_else(|| {
-                AnisetteError::InvalidResponse(
-                    "lookup response missing midStartProvisioning".to_string(),
-                )
+                AnisetteError::InvalidResponse(format!(
+                    "lookup response missing midStartProvisioning: {}",
+                    body_snippet(&text)
+                ))
             })?;
         let end_provisioning_url = urls
             .get("midFinishProvisioning")
             .and_then(|value| value.as_string())
             .ok_or_else(|| {
-                AnisetteError::InvalidResponse(
-                    "lookup response missing midFinishProvisioning".to_string(),
-                )
+                AnisetteError::InvalidResponse(format!(
+                    "lookup response missing midFinishProvisioning: {}",
+                    body_snippet(&text)
+                ))
             })?;
         debug!(
             "Got provisioning urls: {} and {}",
@@ -400,9 +421,20 @@ impl AnisetteClient {
                         .body(plist_to_string(&body_data)?)
                         .send()
                         .await?;
+                    let status = resp.status();
                     let text = resp.text().await?;
+                    debug!(
+                        "Start provisioning returned HTTP {status}: {}",
+                        body_snippet(&text)
+                    );
 
-                    let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
+                    let protocol_val =
+                        plist::Value::from_reader(Cursor::new(text.as_str())).map_err(|err| {
+                            AnisetteError::InvalidResponse(format!(
+                                "start provisioning response (HTTP {status}) is not a plist ({err}): {}",
+                                body_snippet(&text)
+                            ))
+                        })?;
                     let spim = protocol_val
                         .as_dictionary()
                         .and_then(|dict| dict.get("Response"))
@@ -410,9 +442,10 @@ impl AnisetteClient {
                         .and_then(|dict| dict.get("spim"))
                         .and_then(|value| value.as_string())
                         .ok_or_else(|| {
-                            AnisetteError::InvalidResponse(
-                                "start provisioning response missing spim".to_string(),
-                            )
+                            AnisetteError::InvalidResponse(format!(
+                                "start provisioning response missing spim (HTTP {status}): {}",
+                                body_snippet(&text)
+                            ))
                         })?;
 
                     debug!("GiveStartProvisioningData");
@@ -442,17 +475,29 @@ impl AnisetteClient {
                         .body(plist_to_string(&body_data)?)
                         .send()
                         .await?;
+                    let status = resp.status();
                     let text = resp.text().await?;
+                    debug!(
+                        "End provisioning returned HTTP {status}: {}",
+                        body_snippet(&text)
+                    );
 
-                    let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
+                    let protocol_val =
+                        plist::Value::from_reader(Cursor::new(text.as_str())).map_err(|err| {
+                            AnisetteError::InvalidResponse(format!(
+                                "end provisioning response (HTTP {status}) is not a plist ({err}): {}",
+                                body_snippet(&text)
+                            ))
+                        })?;
                     let response = protocol_val
                         .as_dictionary()
                         .and_then(|dict| dict.get("Response"))
                         .and_then(|value| value.as_dictionary())
                         .ok_or_else(|| {
-                            AnisetteError::InvalidResponse(
-                                "end provisioning response missing Response".to_string(),
-                            )
+                            AnisetteError::InvalidResponse(format!(
+                                "end provisioning response missing Response (HTTP {status}): {}",
+                                body_snippet(&text)
+                            ))
                         })?;
 
                     debug!("GiveEndProvisioningData");
@@ -466,17 +511,19 @@ impl AnisetteClient {
                         .get("ptm")
                         .and_then(|value| value.as_string())
                         .ok_or_else(|| {
-                            AnisetteError::InvalidResponse(
-                                "end provisioning response missing ptm".to_string(),
-                            )
+                            AnisetteError::InvalidResponse(format!(
+                                "end provisioning response missing ptm: {}",
+                                body_snippet(&text)
+                            ))
                         })?;
                     let tk = response
                         .get("tk")
                         .and_then(|value| value.as_string())
                         .ok_or_else(|| {
-                            AnisetteError::InvalidResponse(
-                                "end provisioning response missing tk".to_string(),
-                            )
+                            AnisetteError::InvalidResponse(format!(
+                                "end provisioning response missing tk: {}",
+                                body_snippet(&text)
+                            ))
                         })?;
                     let end_provisioning = EndProvisioning { ptm, tk };
                     connection
@@ -526,7 +573,13 @@ fn parse_headers_response(
     client_info: &str,
     state: &AnisetteState,
 ) -> Result<AnisetteData, AnisetteError> {
-    let headers: AnisetteHeadersResponse = serde_json::from_str(body)?;
+    let headers: AnisetteHeadersResponse = serde_json::from_str(body).map_err(|err| {
+        debug!(
+            "Unexpected get_headers response: {}",
+            body_snippet(body)
+        );
+        AnisetteError::SerdeError(err)
+    })?;
     match headers {
         AnisetteHeadersResponse::GetHeadersError { message } => {
             if message.contains("-45061") {
